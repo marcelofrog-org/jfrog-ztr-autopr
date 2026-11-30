@@ -19,11 +19,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Authenticate to JFrog (OIDC)
+        id: jfrog
+        uses: jfrog/setup-jfrog-cli@v5.3.5
+        with:
+          oidc-provider-name: ${{ env.JF_OIDC_PROVIDER }}
+          oidc-audience: ${{ env.JF_OIDC_AUDIENCE }}
+
       - uses: jfrog/frogbot@v3
         env:
           JF_URL: ${{ secrets.JF_URL }}
-          # JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+          JF_USER: ${{ steps.jfrog.outputs.user }}
+          JF_PASSWORD: ${{ steps.jfrog.outputs.password }}
           JF_GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JF_GIT_BASE_BRANCH: ${{ github.ref_name }}
-          JF_OIDC_PROVIDER: ${{ github.repository }}@github # created by the Frogbot GitHub integration in JFrog
-          JF_OIDC_AUDIENCE: ${{ vars.JF_OIDC_AUDIENCE || 'jfrog-github' }}
