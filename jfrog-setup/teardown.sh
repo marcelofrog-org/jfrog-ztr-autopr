@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Resets the demo: deletes everything setup.sh created (AppTrust app, the builds CI published,
-# repositories AND the artifacts in them, the project, the project-admin user and the CI user).
+# repositories AND the artifacts in them, the project, the project-admin user and the CI user, plus the GitHub
+# Actions variables and secrets on GITHUB_REPOSITORY).
 # The OIDC provider <owner>/<repo>@github belongs to the Frogbot GitHub integration and is not touched.
 # Re-run ./setup.sh afterwards for a clean environment.
 #
@@ -38,6 +39,12 @@ box_add n "$(bl "CI user" "$CI_USER")"
 box_add n "$(bl Builds "all builds in $BUILD_INFO_REPO")"
 box_add n "$(bl Repositories "$(( ${#VIRTUAL_REPOS[@]} + ${#OTHER_REPOS[@]} ))")"
 for repo in "${VIRTUAL_REPOS[@]}" "${OTHER_REPOS[@]}"; do box_add d "  - $repo"; done
+if [[ -n "$GITHUB_REPOSITORY" ]]; then
+  box_add n ""
+  box_add n "$(bl "GitHub repo" "$GITHUB_REPOSITORY")"
+  box_add n "$(bl Variables "${GITHUB_VARIABLE_NAMES[*]}")"
+  box_add n "$(bl Secrets "${GITHUB_SECRET_NAMES[*]}")"
+fi
 box_render "$RED" heavy
 
 if [[ "$DRY_RUN" != 1 && "${1:-}" != "--yes" ]]; then
@@ -96,6 +103,42 @@ section "Repositories"
 for repo in "${VIRTUAL_REPOS[@]}" "${OTHER_REPOS[@]}"; do
   remove repo "$repo" "" "/artifactory/api/repositories/$repo" "/artifactory/api/repositories/$repo"
 done
+
+# GitHub Actions variables and secrets that setup.sh created on GITHUB_REPOSITORY.
+section "GitHub Actions variables and secrets"
+if [[ -z "$GITHUB_REPOSITORY" ]]; then
+  warn "GITHUB_REPOSITORY is not set: skipping the GitHub variables and secrets"
+else
+  if [[ "$DRY_RUN" == 1 ]]; then
+    vars_json="$(printf '%s\n' "${GITHUB_VARIABLE_NAMES[@]}" | jq -R '{name:.}' | jq -s .)"
+    secrets_json="$(printf '%s\n' "${GITHUB_SECRET_NAMES[@]}" | jq -R '{name:.}' | jq -s .)"
+  else
+    require_gh
+    vars_json="$(gh_list variable name)"
+    secrets_json="$(gh_list secret name)"
+  fi
+  for kind_names in "variable:${GITHUB_VARIABLE_NAMES[*]}" "secret:${GITHUB_SECRET_NAMES[*]}"; do
+    kind="${kind_names%%:*}"
+    if [[ "$kind" == variable ]]; then present_json="$vars_json"; else present_json="$secrets_json"; fi
+    for name in ${kind_names#*:}; do
+      if jq -e --arg n "$name" 'any(.[]; .name == $n)' <<<"$present_json" >/dev/null; then
+        if [[ "$DRY_RUN" == 1 ]]; then
+          status delete "$kind" "$name" "$GITHUB_REPOSITORY"
+          show_request "gh $kind delete $name -R $GITHUB_REPOSITORY"
+        else
+          if ! gh "$kind" delete "$name" -R "$GITHUB_REPOSITORY" >"$TMP/out" 2>"$TMP/err"; then
+            fail "gh $kind delete $name failed"
+            printf '%s' "$E_DIM" >&2; sed 's/^/      /' "$TMP/err" "$TMP/out" >&2; printf '%s\n' "$E_RESET" >&2
+            exit 1
+          fi
+          status delete "$kind" "$name" "$GITHUB_REPOSITORY"
+        fi
+      else
+        status absent "$kind" "$name" "$GITHUB_REPOSITORY"
+      fi
+    done
+  done
+fi
 
 # The project must be empty of repos before it can be deleted.
 section "User and project"
