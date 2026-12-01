@@ -55,7 +55,7 @@ Every repository is created with Xray indexing on (`xrayIndex`). A repository th
 - **Bash**, **`jq`**, and **`openssl`** (used to generate the admin password).
 - **JDK 21 and Maven.** `jf mvn` needs both. If `java` or `mvn` is not on your `PATH`, or `JAVA_HOME` points at a missing JDK, `setup.sh` searches for the binaries and writes `JAVA_HOME` and `M2_HOME` into the root `.env`. `M2_HOME` is the Maven directory that contains `bin` and `lib`. Every script then prepends those `bin` directories to `PATH`.
 - **JFrog CLI (`jf`)** with the `apptrust` command. Check with `jf apptrust --help`. If it's missing, upgrade the CLI: <https://jfrog.com/getcli>.
-- **GitHub CLI (`gh`)**, logged in with `gh auth login` as an admin of `GITHUB_REPOSITORY`. `setup.sh` uses it to set the repository variables. Check with `gh auth status`.
+- **GitHub CLI (`gh`)**, logged in with `gh auth login` as an admin of `GITHUB_REPOSITORY`. `setup.sh` uses it to set the repository variables and secrets, and `teardown.sh` to delete them. Check with `gh auth status`.
 
 ### 2. A JFrog Platform that supports this
 
@@ -128,13 +128,23 @@ Output is color-coded (green created, dim unchanged, red errors, yellow warnings
 
 ## After it runs (manual steps)
 
-1. **GitHub repository variables are set by `setup.sh`** with the `gh` CLI, on `GITHUB_REPOSITORY`. No secrets are created: the workflow authenticates with OIDC.
+1. **GitHub Actions variables and secrets are set by `setup.sh`** with the `gh` CLI, on `GITHUB_REPOSITORY`. `teardown.sh` deletes them.
 
    | Variable | Value |
    |---|---|
    | `JF_URL` | `https://<JFROG_FQDN>` |
+   | `JF_GIT_API_ENDPOINT` | `https://api.github.com` (`JF_GIT_API_ENDPOINT` in `.env` overrides it) |
    | `JF_PROJECT_KEY` | `PROJECT_KEY` from `.env` |
    | `JF_OIDC_AUDIENCE` | `OIDC_AUDIENCE` from `.env` (the audience the OIDC provider accepts) |
+
+   | Secret | Value |
+   |---|---|
+   | `JF_ACCESS_TOKEN` | A new access token for the CI user (`CI_USER`), valid for `CI_TOKEN_TTL` seconds (default 15 days). It stops working after that: run `./rotate-token.sh` before then. |
+   | `JF_GIT_TOKEN` | A GitHub PAT for Frogbot (full access to repo and actions, able to submit PRs). GitHub has no API to create one: put it in `.env` as `JF_GIT_TOKEN`, or `setup.sh` asks for it (hidden input). |
+
+   A secret cannot be read back, so `setup.sh` leaves one that already exists alone.
+
+   **Renewing `JF_ACCESS_TOKEN`:** `./rotate-token.sh` mints a new token for the CI user and overwrites the secret (`DRY_RUN=1` shows the plan). Run it before the 15 days are up. The old token keeps working until it expires. To replace `JF_GIT_TOKEN`: `gh secret delete JF_GIT_TOKEN -R owner/repo`, then re-run `setup.sh`.
 
    The workflows set the provider name themselves (`JF_OIDC_PROVIDER: ${{ github.repository }}@github`), so no variable is needed for it. A `JF_OIDC_PROVIDER` variable left over from an earlier run is ignored.
 

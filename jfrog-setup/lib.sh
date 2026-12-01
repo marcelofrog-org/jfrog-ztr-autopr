@@ -352,8 +352,56 @@ MAVEN_REMOTE="$P-maven-remote";   MAVEN_VIRTUAL="$P-maven-virtual"
 MAVEN_PATCH="$P-maven-patch-local"   # local patch repo for JFrog ZTR; first in the Maven virtual
 DOCKER_DEV="$P-docker-dev-local"; DOCKER_PROD="$P-docker-prod-local"
 DOCKER_REMOTE="$P-docker-remote"; DOCKER_VIRTUAL="$P-docker-virtual"
+FROGBOT_REPO="$P-frogbot"            # generic local repo for Frogbot, assigned to the project
 VIRTUAL_REPOS=("$MAVEN_VIRTUAL" "$DOCKER_VIRTUAL")
-OTHER_REPOS=("$MAVEN_PATCH" "$MAVEN_DEV" "$MAVEN_PROD" "$MAVEN_REMOTE" "$DOCKER_DEV" "$DOCKER_PROD" "$DOCKER_REMOTE")
+OTHER_REPOS=("$FROGBOT_REPO" "$MAVEN_PATCH" "$MAVEN_DEV" "$MAVEN_PROD" "$MAVEN_REMOTE" "$DOCKER_DEV" "$DOCKER_PROD" "$DOCKER_REMOTE")
+
+# GitHub Actions variables and secrets that setup.sh creates on GITHUB_REPOSITORY and teardown.sh deletes.
+GITHUB_VARIABLE_NAMES=(JF_URL JF_GIT_API_ENDPOINT JF_PROJECT_KEY JF_OIDC_AUDIENCE)
+GITHUB_SECRET_NAMES=(JF_ACCESS_TOKEN JF_GIT_TOKEN)
+
+# require_gh: the gh CLI must be installed and logged in.
+require_gh() {
+  command -v gh >/dev/null || die "gh (GitHub CLI) is required" "Install it: brew install gh, then: gh auth login"
+  gh auth status >/dev/null 2>&1 || die "gh is not logged in" "Run: gh auth login (needs admin on $GITHUB_REPOSITORY)"
+}
+
+# gh_list <variable|secret> <json fields>: JSON list of the repository's Actions variables or secrets.
+gh_list() {
+  local json
+  if ! json="$(gh "$1" list -R "$GITHUB_REPOSITORY" --json "$2" 2>"$TMP/err")"; then
+    fail "Could not list ${1}s for $GITHUB_REPOSITORY"
+    printf '%s' "$E_DIM" >&2; sed 's/^/      /' "$TMP/err" >&2; printf '%s\n' "$E_RESET" >&2
+    hint "Check that you have admin rights on $GITHUB_REPOSITORY"
+    exit 1
+  fi
+  printf '%s' "$json"
+}
+
+# set_github_secret <name> <value>: the value goes through stdin, never on the command line.
+set_github_secret() {
+  if ! printf '%s' "$2" | gh secret set "$1" --app actions -R "$GITHUB_REPOSITORY" >"$TMP/out" 2>"$TMP/err"; then
+    fail "gh secret set $1 failed"
+    printf '%s' "$E_DIM" >&2; sed 's/^/      /' "$TMP/err" "$TMP/out" >&2; printf '%s\n' "$E_RESET" >&2
+    exit 1
+  fi
+}
+
+# mint_ci_token: prints a new access token for the CI user (admin API, scope: that user's own permissions).
+# It expires after CI_TOKEN_TTL seconds. Used by setup.sh and rotate-token.sh.
+mint_ci_token() {
+  local body
+  body="$(jq -n --arg u "$CI_USER" --argjson ttl "$CI_TOKEN_TTL" \
+    '{username:$u, scope:"applied-permissions/user", expires_in:$ttl, refreshable:false,
+      description:"GitHub Actions secret JF_ACCESS_TOKEN (jfrog-setup)"}')"
+  send POST /access/api/v1/tokens "$body"
+  [[ "$DRY_RUN" != 1 ]] || return 0
+  jq -r '.access_token // empty' "$TMP/out"
+  rm -f "$TMP/out"
+}
+
+# ttl_label <seconds>: "15 days", for messages.
+ttl_label() { if (( $1 == 0 )); then printf 'never expires'; elif (( $1 % 86400 == 0 )); then printf '%s days' "$(( $1 / 86400 ))"; else printf '%ss' "$1"; fi; }
 
 # ==== API helpers ================================================================
 # exists <path>: true when GET <path> returns 2xx.

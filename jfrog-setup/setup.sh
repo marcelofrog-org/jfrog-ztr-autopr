@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Creates the JFrog Project (+ a new project-admin user), Artifactory repositories,
-# a CI user with project roles, and the AppTrust application for the sample app.
+# a CI user with project roles, the AppTrust application for the sample app, and the GitHub Actions
+# variables and secrets (including an access token for the CI user) that the workflows use.
 # (The GitHub OIDC provider and its identity mapping come from the Frogbot integration, not from here.)
 # Idempotent: anything that already exists is skipped.
 #
@@ -193,24 +194,19 @@ ensure_app() {
   status create app "$APP_KEY" "$detail"
 }
 
-# GitHub repository VARIABLES the workflow reads, set with the gh CLI. There are no secrets:
-# the workflow authenticates with OIDC. A variable that already has the right value is left alone.
+# GitHub repository VARIABLES the workflows read, set with the gh CLI.
+# A variable that already has the right value is left alone.
 ensure_github_vars() {
   local pair name value json current count act
   if [[ "$DRY_RUN" == 1 ]]; then
     json='[]'
   else
-    command -v gh >/dev/null || die "gh (GitHub CLI) is required" "Install it: brew install gh, then: gh auth login"
-    gh auth status >/dev/null 2>&1 || die "gh is not logged in" "Run: gh auth login (needs admin on $GITHUB_REPOSITORY)"
-    if ! json="$(gh variable list -R "$GITHUB_REPOSITORY" --json name,value 2>"$TMP/err")"; then
-      fail "Could not list variables for $GITHUB_REPOSITORY"
-      printf '%s' "$E_DIM" >&2; sed 's/^/      /' "$TMP/err" >&2; printf '%s\n' "$E_RESET" >&2
-      hint "Check that you have admin rights on $GITHUB_REPOSITORY"
-      exit 1
-    fi
+    require_gh
+    json="$(gh_list variable name,value)"
   fi
   for pair in \
     "JF_URL=$JFROG_URL" \
+    "JF_GIT_API_ENDPOINT=$JF_GIT_API_ENDPOINT" \
     "JF_PROJECT_KEY=$PROJECT_KEY" \
     "JF_OIDC_AUDIENCE=$OIDC_AUDIENCE"
   do
@@ -233,6 +229,57 @@ ensure_github_vars() {
     fi
     status "$act" variable "$name" "$value"
   done
+}
+
+# GitHub repository SECRETS, set with the gh CLI. A secret cannot be read back, so one that already
+# exists is left alone (no new token is minted). JF_ACCESS_TOKEN expires: renew it with ./rotate-token.sh.
+#   JF_ACCESS_TOKEN  a new access token for the CI user created above
+#   JF_GIT_TOKEN     the Frogbot GitHub PAT: from JF_GIT_TOKEN in .env, or asked for (GitHub cannot mint one)
+ensure_github_secrets() {
+  local json name token detail
+  if [[ "$DRY_RUN" == 1 ]]; then
+    json='[]'
+  else
+    require_gh
+    json="$(gh_list secret name)"
+  fi
+  has_secret() { jq -e --arg n "$1" 'any(.[]; .name == $n)' <<<"$json" >/dev/null; }
+
+  # JF_GIT_TOKEN first: ask for it before anything is minted.
+  name=JF_GIT_TOKEN; detail="Frogbot GitHub PAT"
+  if has_secret "$name"; then
+    status exists secret "$name" "$detail"
+  elif [[ "$DRY_RUN" == 1 ]]; then
+    status create secret "$name" "$detail, from .env or asked for"
+    show_request "gh secret set $name --app actions -R $GITHUB_REPOSITORY (value: ********)"
+  else
+    token="$JF_GIT_TOKEN"
+    if [[ -z "$token" ]]; then
+      [[ -t 0 ]] || die "JF_GIT_TOKEN is not set" \
+        "Create a GitHub PAT for Frogbot (full access to repo and actions, able to submit PRs)" \
+        "Put it in the root .env as JF_GIT_TOKEN=... and re-run"
+      info "Frogbot needs a GitHub PAT with full access to repo and actions (it opens PRs). Create one at https://github.com/settings/tokens"
+      printf '  %sPaste the token (input is hidden):%s ' "$BOLD" "$RESET"
+      read -r -s token; echo
+      [[ -n "$token" ]] || die "No token entered" "Set JF_GIT_TOKEN in the root .env and re-run"
+    fi
+    set_github_secret "$name" "$token"
+    status create secret "$name" "$detail"
+  fi
+
+  name=JF_ACCESS_TOKEN; detail="access token for $CI_USER, valid $(ttl_label "$CI_TOKEN_TTL"), renew with ./rotate-token.sh"
+  if has_secret "$name"; then
+    status exists secret "$name" "$detail"
+  elif [[ "$DRY_RUN" == 1 ]]; then
+    status create secret "$name" "$detail"
+    mint_ci_token
+    show_request "gh secret set $name --app actions -R $GITHUB_REPOSITORY (value: ********)"
+  else
+    token="$(mint_ci_token)"
+    [[ -n "$token" ]] || die "The access token request for $CI_USER returned no token"
+    set_github_secret "$name" "$token"
+    status create secret "$name" "$detail"
+  fi
 }
 
 # ==== Run ========================================================================
@@ -261,6 +308,8 @@ ensure_repo "$MAVEN_DEV"     "$(local_repo "$MAVEN_DEV"   maven  "$DEV_ENVIRONME
 ensure_repo "$MAVEN_PROD"    "$(local_repo "$MAVEN_PROD"  maven  "$PROD_ENVIRONMENT")" "local maven $DOT env $(envd "$PROD_ENVIRONMENT") $DOT Xray"
 # Patch repo for JFrog ZTR: no environment (not part of promotion), holds patched libraries.
 ensure_repo "$MAVEN_PATCH"   "$(local_repo "$MAVEN_PATCH" maven  "" "Local patch repo for JFrog ZTR")" "local maven $DOT JFrog ZTR patches, resolved first $DOT Xray"
+# Generic repo for Frogbot: no environment, assigned to the project via projectKey.
+ensure_repo "$FROGBOT_REPO"  "$(local_repo "$FROGBOT_REPO" generic "" "Generic repo for Frogbot")" "local generic $DOT Frogbot, project $PROJECT_KEY $DOT Xray"
 ensure_repo "$DOCKER_DEV"    "$(local_repo "$DOCKER_DEV"  docker "$DEV_ENVIRONMENT")"  "local docker $DOT env $(envd "$DEV_ENVIRONMENT") $DOT Xray"
 ensure_repo "$DOCKER_PROD"   "$(local_repo "$DOCKER_PROD" docker "$PROD_ENVIRONMENT")" "local docker $DOT env $(envd "$PROD_ENVIRONMENT") $DOT Xray"
 ensure_repo "$MAVEN_REMOTE"  "$(remote_repo "$MAVEN_REMOTE"  maven  "$MAVEN_UPSTREAM_URL")"  "remote maven $DOT $MAVEN_UPSTREAM_URL $DOT Xray, Curation"
@@ -283,6 +332,9 @@ ensure_app
 section "GitHub repository variables"
 ensure_github_vars
 
+section "GitHub repository secrets"
+ensure_github_secrets
+
 # ==== Summary ====================================================================
 if [[ "$DRY_RUN" == 1 ]]; then
   caution "Dry run complete: nothing was changed ($N_CHANGED would change, $N_UNCHANGED already in place)"
@@ -295,6 +347,7 @@ section "What you have now"
 kv "Maven virtual" "$MAVEN_VIRTUAL"
 kv "  members" "patch-local, dev-local, prod-local, remote (in this order)"
 kv "Maven config" "$MAVEN_VIRTUAL for releases and snapshots (jf mvn; plain mvn ignores it)"
+kv "Frogbot repo" "$FROGBOT_REPO (generic, assigned to $PROJECT_KEY)"
 kv "Docker virtual" "$DOCKER_VIRTUAL"
 kv "  members" "dev-local, prod-local, remote"
 kv "Docker push (CI)" "$DOCKER_DEV"
@@ -303,7 +356,8 @@ kv "Project admin" "$PROJECT_ADMIN_USER (Project Admin of $PROJECT_KEY)"
 kv "Xray" "indexing on for every repository, and for builds in $BUILD_INFO_REPO (pattern $BUILD_INDEX_PATTERN)"
 kv "Curation" "$MAVEN_REMOTE"
 
-kv "GitHub variables" "JF_URL, JF_PROJECT_KEY, JF_OIDC_AUDIENCE on $GITHUB_REPOSITORY (no secrets)"
+kv "GitHub variables" "${GITHUB_VARIABLE_NAMES[*]} on $GITHUB_REPOSITORY"
+kv "GitHub secrets" "${GITHUB_SECRET_NAMES[*]} on $GITHUB_REPOSITORY"
 
 # The generated password goes last so it is the last thing on screen.
 if [[ "$GENERATED_PASSWORD" == 1 ]]; then
