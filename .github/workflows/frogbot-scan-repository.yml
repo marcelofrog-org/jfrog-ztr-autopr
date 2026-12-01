@@ -13,6 +13,11 @@ permissions:
   contents: write
   security-events: write
 
+env:
+  JF_URL: ${{ vars.JF_URL }}
+  JF_OIDC_PROVIDER: ${{ github.repository }}@github # created by the Frogbot GitHub integration in JFrog
+  JF_OIDC_AUDIENCE: ${{ vars.JF_OIDC_AUDIENCE || 'jfrog-github' }} # setup.sh sets it from OIDC_AUDIENCE
+
 jobs:
   scan-repository:
     runs-on: ubuntu-latest
